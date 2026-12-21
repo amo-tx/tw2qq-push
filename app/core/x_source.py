@@ -84,54 +84,107 @@ def _api_headers(bearer: str, ct0: str, referer: str = "https://x.com/home") -> 
 
 
 def _extract_api_creds(s: requests.Session, html: str, limit: int = 25) -> tuple:
-    """从页面引用的 JS 里提取 Bearer 与若干 GraphQL 操作的 queryId"""
+    """从页面 HTML 与引用的 JS（兼容旧 main.js 与新 x-web entry-client → assets/*.js）提取 Bearer 与 queryId"""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
     bearer, qids = None, {}
     ops = ("Viewer", "Following", "Followers", "UserTweets", "UserByScreenName")
+    bearer_pats = (
+        re.compile(r'Bearer\s+([A-Za-z0-9%\-_]{80,})'),
+        re.compile(r'(AAAA[A-Za-z0-9%\-_]{80,})'),
+    )
+    qid_pats = {
+        op: [
+            re.compile(rf'queryId\s*:\s*["\']([^"\']+)["\']\s*,\s*operationName\s*:\s*["\']{op}["\']'),
+            re.compile(rf'operationName\s*:\s*["\']{op}["\'][^{{}}]{{0,240}}?queryId\s*:\s*["\']([^"\']+)["\']'),
+            re.compile(rf'["\']queryId["\']\s*:\s*["\']([^"\']+)["\']\s*,\s*["\']operationName["\']\s*:\s*["\']{op}["\']'),
+            re.compile(rf'queryId\s*:\s*["\']([^"\']+)["\'][^{{}}]{{0,240}}?operationName\s*:\s*["\']{op}["\']'),
+        ]
+        for op in ops
+    }
+
+    def _scan_text(text: str):
+        nonlocal bearer
+        if not text:
+            return
+        if not bearer:
+            for bp in bearer_pats:
+                m = bp.search(text)
+                if m:
+                    bearer = m.group(1)
+                    break
+        for op in ops:
+            if op in qids:
+                continue
+            for pat in qid_pats[op]:
+                m = pat.search(text)
+                if m:
+                    qids[op] = m.group(1)
+                    break
+
+    # 1. 新版 x-web 把 Bearer 直接内嵌在 HTML 里，先扫 HTML
+    _scan_text(html or "")
+
     js_urls = []
     for u in re.findall(r'https://abs\.twimg\.com/[^\s"\'<>\\]+?\.js(?:\?[^\s"\'<>\\]*)?', html or ""):
         if u not in js_urls:
             js_urls.append(u)
-    # 优先扫描最可能包含 queryId 与 Bearer 的 chunk（main / api / ondemand / bundle）
+
     def _rank(u: str) -> int:
         ul = u.lower()
-        if "/main." in ul:
+        if "/entry-client-" in ul or "/main." in ul:
             return 0
         if "api." in ul or "graphql" in ul:
             return 1
         if "ondemand." in ul or "bundle." in ul:
             return 2
         return 3
+
     js_urls.sort(key=_rank)
     scanned = 0
+    seen_urls = set(js_urls)
+    extra_chunks = []
+
     for u in js_urls[:limit]:
         scanned += 1
         try:
             js = s.get(u, timeout=25).text
         except Exception:
             continue
-        if not bearer:
-            m = re.search(r'Bearer\s+([A-Za-z0-9%\-_]{80,})', js)
-            if not m:
-                m = re.search(r'(AAAA[A-Za-z0-9%\-_]{80,})', js)
-            bearer = m.group(1) if m else None
-        for op in ops:
-            if op in qids:
-                continue
-            for pat in (
-                rf'queryId\s*:\s*["\']([^"\']+)["\']\s*,\s*operationName\s*:\s*["\']{op}["\']',
-                rf'operationName\s*:\s*["\']{op}["\'][^{{}}]{{0,240}}?queryId\s*:\s*["\']([^"\']+)["\']',
-                rf'["\']queryId["\']\s*:\s*["\']([^"\']+)["\']\s*,\s*["\']operationName["\']\s*:\s*["\']{op}["\']',
-                rf'queryId\s*:\s*["\']([^"\']+)["\'][^{{}}]{{0,240}}?operationName\s*:\s*["\']{op}["\']',
-            ):
-                m = re.search(pat, js)
-                if m:
-                    qids[op] = m.group(1)
-                    break
+        _scan_text(js)
+        # 2. 兼容 X 新版 x-web 懒加载分包：entry-client-*.js 内引用相对路径 assets/*.js
+        if "/x-web/" in u and not qids.get("UserTweets"):
+            base_url = u.rsplit("/", 1)[0] + "/"
+            for rel in re.findall(r'["\'](assets/[A-Za-z0-9._-]+\.js)["\']', js):
+                cu = base_url + rel
+                if cu not in seen_urls:
+                    seen_urls.add(cu)
+                    extra_chunks.append(cu)
         if bearer and all(op in qids for op in ops):
             break
+
+    # 3. 若顶层 JS 未找到 UserTweets，则并发扫描 x-web assets 分包（最多 100 个，找到即停）
+    if not qids.get("UserTweets") and extra_chunks:
+        def _fetch(url: str) -> str:
+            try:
+                return s.get(url, timeout=15).text
+            except Exception:
+                return ""
+
+        batch = extra_chunks[:100]
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            futs = [ex.submit(_fetch, cu) for cu in batch]
+            for fut in as_completed(futs):
+                scanned += 1
+                _scan_text(fut.result())
+                if qids.get("UserTweets") and qids.get("UserByScreenName") and bearer:
+                    for pending in futs:
+                        pending.cancel()
+                    break
+
     if not qids.get("UserTweets") or not bearer:
-        logging.warning("X JS 凭据提取不完整: total_js=%d scanned=%d bearer=%s qids=%s",
-                        len(js_urls), scanned, bool(bearer), ",".join(sorted(qids)))
+        logging.warning("X JS 凭据提取不完整: total_js=%d extra_chunks=%d scanned=%d bearer=%s qids=%s",
+                        len(js_urls), len(extra_chunks), scanned, bool(bearer), ",".join(sorted(qids)))
     return bearer, qids
 
 
