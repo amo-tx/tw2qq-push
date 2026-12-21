@@ -1,9 +1,14 @@
 # -*- coding: utf-8 -*-
-"""推文自动翻译引擎链：
-1. LLM（Pollinations 免费 OpenAI 兼容接口，走程序代理）——质量最好，保留语气
-2. Google 免费端点（走程序代理）——快但直译
-3. MyMemory 兜底（免代理）
-结果带 24h 内存缓存。
+"""推文自动翻译引擎链（目标恒为简体中文）：
+1. LLM（Pollinations 免费 OpenAI 兼容接口）——质量最好，保留语气
+2. Google 免费端点多 client 轮换（gtx 429 时自动切 dict-chrome-ex）——快
+3. MyMemory 兜底——按字符粗判源语种，杜绝 auto|zh-CN 非法报错
+
+任何一环成功即返回；全链失败才返回空串。带 24h 内存缓存。
+关键修复（2026-11-24）：
+- mymemory 原先 langpair=auto|zh-CN 会被服务端拒绝（'AUTO' IS AN INVALID SOURCE LANGUAGE），
+  导致兜底永远失效 → 改为 _guess_src_lang 粗判 ja/ko/en/zh。
+- _google 原先只有 gtx client，被限流 429 就整环失败 → 轮换多个 client。
 """
 import logging
 import re
@@ -17,7 +22,7 @@ UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.3
 _cache: dict = {}          # text -> 译文
 _CACHE_TTL = 24 * 3600
 _cache_ts: dict = {}       # text -> 缓存时间
-_TIMEOUT = 30
+_TIMEOUT = 25
 
 _PROMPT = (
     "你是推文翻译器。把下面的社交媒体帖子翻译成简体中文："
@@ -38,69 +43,96 @@ def _looks_foreign(text: str) -> bool:
     return letters >= max(8, int(len(stripped) * 0.5)) and not re.search(r"[\u4e00-\u9fff]", stripped)
 
 
+def _guess_src_lang(text: str) -> str:
+    """按字符粗判源语种，返回 MyMemory 可用的 2 字母代码（杜绝 auto 非法值）"""
+    if re.search(r"[\u3040-\u30ff]", text):        # 日文假名
+        return "ja"
+    if re.search(r"[\uac00-\ud7af]", text):        # 韩文谚文
+        return "ko"
+    if re.search(r"[\u0400-\u04ff]", text):        # 西里尔
+        return "ru"
+    if re.search(r"[\u4e00-\u9fff]", text):        # 已含汉字
+        return "zh-CN"
+    return "en"                                    # 其余（拉丁等）按英文处理
+
+
 def _llm(text: str) -> str:
     """Pollinations 免费 LLM（OpenAI 兼容），翻译质量最好"""
     last_err = None
-    for attempt in range(3):  # 免费额度按 IP 限流，402/429 时重试
+    for attempt in range(2):
         try:
             r = requests.post(
                 "https://text.pollinations.ai/openai",
                 json={"model": "openai", "referrer": "twitter2qq",
                       "messages": [{"role": "user", "content": _PROMPT + text}]},
-                headers=UA, timeout=90,
+                headers=UA, timeout=60,
             )
             if r.status_code == 200:
                 break
             last_err = f"HTTP {r.status_code}"
-            time.sleep(4)
+            time.sleep(2)
         except Exception as e:
             last_err = str(e)[:120]
-            time.sleep(4)
+            time.sleep(2)
     else:
         raise RuntimeError(last_err or "LLM 不可用")
     data = r.json()
     out = ((data.get("choices") or [{}])[0].get("message") or {}).get("content", "")
     out = re.sub(r"<think>.*?</think>", "", out or "", flags=re.S).strip()
-    # 有些模型会带前后缀说明，截掉明显不是译文的引号包裹
+    # 截掉模型偶尔包裹的引号/说明
     if out and len(out) < len(text) * 4:
         return out
     raise RuntimeError("LLM 响应异常")
 
 
 def _google(text: str) -> str:
-    """Google translate 免费端点（无需 key），需能访问 translate.googleapis.com"""
-    r = requests.get(
-        "https://translate.googleapis.com/translate_a/single",
-        params={"client": "gtx", "sl": "auto", "tl": "zh-CN", "dt": "t", "q": text},
-        headers=UA, timeout=_TIMEOUT,
-    )
-    r.raise_for_status()
-    segs = r.json()[0] or []
-    return "".join(s[0] for s in segs if s and s[0])
+    """Google 免费端点，多 client 轮换：gtx 被 429 时切 dict-chrome-ex/chrome"""
+    last_err = None
+    for client in ("gtx", "dict-chrome-ex", "chrome"):
+        try:
+            r = requests.get(
+                "https://translate.googleapis.com/translate_a/single",
+                params={"client": client, "sl": "auto", "tl": "zh-CN", "dt": "t", "q": text},
+                headers=UA, timeout=_TIMEOUT,
+            )
+            if r.status_code != 200:
+                last_err = f"{client} HTTP {r.status_code}"
+                continue
+            segs = r.json()[0] or []
+            out = "".join(s[0] for s in segs if s and s[0])
+            if out.strip():
+                return out
+            last_err = f"{client} 空结果"
+        except Exception as e:
+            last_err = f"{client} {str(e)[:80]}"
+    raise RuntimeError(last_err or "Google 全 client 失败")
 
 
 def _mymemory(text: str, src: str = "") -> str:
-    """MyMemory 兜底（免代理，500 字符/次，分段）"""
+    """MyMemory 兜底（500 字符/次，分段）；src 必须是合法 2 字母或 zh-CN，不能是 auto"""
+    src = (src or _guess_src_lang(text)).strip()
+    if src.lower() == "auto":
+        src = _guess_src_lang(text)
+    pair = f"{src}|zh-CN"
     out = []
     for chunk in re.findall(r".{1,480}(?:\s|$)", text, re.S):
         chunk = chunk.strip()
         if not chunk:
             continue
-        pair = f"{src}|zh-CN" if src else "auto|zh-CN"
         r = requests.get(
             "https://api.mymemory.translated.net/get",
             params={"q": chunk, "langpair": pair}, headers=UA, timeout=_TIMEOUT,
         )
         r.raise_for_status()
         out.append((r.json().get("responseData") or {}).get("translatedText", ""))
-    return "\n".join(out)
+    return "\n".join(x for x in out if x)
 
 
 _ENGINES = {"llm": _llm, "google": _google}
 
 
 def translate(text: str, target: str = "zh-CN", engine: str = "llm") -> str:
-    """翻译推文文本；全部引擎失败或无需翻译时返回空串（调用方自行决定是否附加）"""
+    """翻译推文文本为简体中文；全链失败返回空串（调用方自行决定是否附加）"""
     text = (text or "").strip()
     if not text:
         return ""
@@ -108,7 +140,7 @@ def translate(text: str, target: str = "zh-CN", engine: str = "llm") -> str:
     if hit and time.time() - _cache_ts.get(text, 0) < _CACHE_TTL:
         return hit
     result = ""
-    # 引擎链：首选引擎 → 其余引擎 → MyMemory
+    # 引擎链：首选引擎 → 其余引擎 → MyMemory（源语种已修正）
     chain = []
     primary = _ENGINES.get(engine, _llm)
     chain.append(primary)
@@ -123,7 +155,7 @@ def translate(text: str, target: str = "zh-CN", engine: str = "llm") -> str:
             logging.warning("%s 翻译失败: %s", fn.__name__, str(e)[:120])
     if not result:
         try:
-            result = _mymemory(text)
+            result = _mymemory(text, _guess_src_lang(text))
         except Exception as e2:
             logging.warning("MyMemory 翻译也失败: %s", str(e2)[:120])
     result = (result or "").strip()

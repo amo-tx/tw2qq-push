@@ -324,7 +324,7 @@
 
 <script>
 const $ = id => document.getElementById(id);
-const esc = s => String(s ?? '').replace(/[&<>"']/g, c =>
+const esc = s => String(s === null || s === undefined ? '' : s).replace(/[&<>"']/g, c =>
   ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
 function toast(msg, ok = true) {
@@ -584,7 +584,7 @@ async function refreshStats() {
   const s = await jget('/api/stats');
   const days = [];
   for (let i = 6; i >= 0; i--) days.push(new Date(Date.now() - i * 86400000).toISOString().slice(0, 10));
-  const map = Object.fromEntries(s.by_day.map(x => [x.date, x.count]));
+  const map = {}; s.by_day.forEach(x => { map[x.date] = x.count; });
   const max = Math.max(...days.map(d => map[d] || 0), 1);
   $('bars').innerHTML = days.map(d => {
     const c = map[d] || 0;

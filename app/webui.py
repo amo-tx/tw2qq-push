@@ -626,16 +626,89 @@ def api_push_guard():
     return jsonify(st)
 
 
-@app.route("/api/relay/status")
-def api_relay_status():
-    st = _relay_manager().status()
+# ---- 手机无障碍 APK 的故障转移待发队列（借出-确认）----
+# 真机官方 QQ + 无障碍作为小号掉线时的补发消费者。与 monitor 推送决策解耦，
+# 只搬运 relay_pending 里的失败条目；poly/ack/release 保证不与服务端补投双发。
+from core.phone_outbox import PhoneOutbox
+phone_outbox = PhoneOutbox(BASE)
+
+
+@app.route("/api/phone/status")
+def api_phone_status():
+    return jsonify(phone_outbox.status())
+
+
+@app.route("/api/phone/outbox", methods=["GET", "POST"])
+def api_phone_outbox():
+    """手机领取待发消息（从 relay_pending 借出到 outbox）。
+    GET ?device=&limit= 或 POST JSON {device, limit} 均可。"""
+    if request.method == "POST":
+        body = request.get_json(silent=True) or {}
+        device = body.get("device", "")
+        limit = body.get("limit", 3)
+    else:
+        device = request.args.get("device", "")
+        limit = request.args.get("limit", 3)
+    return jsonify(phone_outbox.poll(
+        device=device, limit=limit,
+        media_base=request.host_url.rstrip("/"),
+        sharecode=request.args.get("sharecode", "")))
+
+
+@app.route("/api/phone/ack", methods=["POST"])
+def api_phone_ack():
+    """手机发送成功，确认删除（不会回到队列）。"""
+    body = request.get_json(silent=True) or {}
+    return jsonify(phone_outbox.ack(body.get("claim", "")))
+
+
+@app.route("/api/phone/release", methods=["POST"])
+def api_phone_release():
+    """手机发送失败，归还 relay_pending 交回服务端续投。"""
+    body = request.get_json(silent=True) or {}
+    return jsonify(phone_outbox.release(body.get("claim", "")))
+
+
+@app.route("/api/phone/media/<path:name>")
+def api_phone_media(name):
+    """供手机下载 relay_pending 里的本地媒体（只取 basename，防穿越）。"""
+    p = phone_outbox.media_file(name)
+    if not p:
+        return "not found", 404
+    from flask import send_file
+    return send_file(str(p), as_attachment=False)
+
+
+_FW_STATUS_CACHE = {"ts": 0.0, "data": None}
+
+
+def _fetch_forwarder_status(ttl: float = 5.0, timeout: float = 0.6) -> dict:
+    """短超时+5s缓存探测本地转发器（5801），避免 Windows 端口拒绝触发 2-4s 卡顿。"""
+    now = time.time()
+    if _FW_STATUS_CACHE["data"] is not None and now - _FW_STATUS_CACHE["ts"] < ttl:
+        return dict(_FW_STATUS_CACHE["data"])
+    try:
+        with socket.create_connection(("127.0.0.1", 5801), timeout=timeout):
+            pass
+    except Exception as e:
+        data = {"ok": False, "error": f"forwarder unreachable: {e}"}
+        _FW_STATUS_CACHE.update(ts=now, data=data)
+        return dict(data)
     try:
         import urllib.request as _ur
         with _ur.build_opener(_ur.ProxyHandler({})).open(
-                "http://127.0.0.1:5801/status", timeout=4) as r:
-            st["forwarder"] = json.loads(r.read().decode("utf-8", "replace"))
+                "http://127.0.0.1:5801/status", timeout=2.5) as r:
+            data = json.loads(r.read().decode("utf-8", "replace"))
     except Exception as e:
-        st["forwarder"] = {"ok": False, "error": str(e)[:120]}
+        data = {"ok": False, "error": str(e)[:120]}
+    _FW_STATUS_CACHE.update(ts=now, data=data)
+    return dict(data)
+
+
+@app.route("/api/relay/status")
+def api_relay_status():
+    st = _relay_manager().status()
+    st["forwarder"] = _fetch_forwarder_status()
     fw = st.get("forwarder") or {}
     # manager.status() 的 need_qrcode 来自 NapCat WebUI 登录态：反向 WS 可能
     # 仍连着，但小号已经在等扫码了。此时不能再用 ws_connected 判成在线。
@@ -917,12 +990,35 @@ def api_health():
               and (gha or paused or age is None or age < max(
                   600, int(monitor.config.get("poll_seconds") or 120) * 3)))
     from core.commands import official_command_stats
+    # 汇总 X 订阅源健康度与手机补发积压数，避免「X 全挂但 health.ok=true」的盲区
+    x_total = x_ok_count = x_err_count = 0
+    try:
+        for _f in (monitor.config.get("twitter") or {}).get("feeds") or []:
+            x_total += 1
+            _key = _f.get("url") or f"x://{_f.get('handle')}"
+            _fs = monitor.feeds_status.get(_key) or {}
+            if _fs.get("last_error"):
+                x_err_count += 1
+            elif _fs.get("last_ok"):
+                x_ok_count += 1
+    except Exception:
+        pass
+    relay_pending_count = None
+    try:
+        _ps = phone_outbox.status()
+        if isinstance(_ps, dict):
+            relay_pending_count = int(_ps.get("pending") or 0)
+    except Exception:
+        relay_pending_count = None
     return jsonify({
         "ok": ok, "service": "twitter2qq",
         "polling": monitor.is_running, "paused": paused,
         "last_check": monitor.last_check,
         "bot_ok": bot_ok, "bot_info": bot_info,
         "proxy_ok": proxy_ok,
+        "x_ok": (x_total == 0 or x_ok_count > 0) and (x_err_count < x_total if x_total else True),
+        "x_feeds": {"total": x_total, "ok": x_ok_count, "error": x_err_count},
+        "relay_pending_count": relay_pending_count,
         "cloud_ok": (cloud.ok if cloud else None),
         "at_commands": official_command_stats(monitor),
         "buttons": official_keyboard_state(monitor),
@@ -1340,14 +1436,7 @@ def api_qq_status():
     if d.get("status") != "online":
         try:
             need_qr = bool(_relay_manager().status().get("need_qrcode"))
-            fw = {}
-            try:
-                import urllib.request as _ur
-                with _ur.build_opener(_ur.ProxyHandler({})).open(
-                        "http://127.0.0.1:5801/status", timeout=4) as r:
-                    fw = json.loads(r.read().decode("utf-8", "replace"))
-            except Exception:
-                fw = {}
+            fw = _fetch_forwarder_status()
             if fw.get("ws_connected") and not need_qr:
                 d["status"] = "online"
                 d["status_source"] = "reverse-ws"

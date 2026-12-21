@@ -83,29 +83,45 @@ def _api_headers(bearer: str, ct0: str, referer: str = "https://x.com/home") -> 
     }
 
 
-def _extract_api_creds(s: requests.Session, html: str, limit: int = 10) -> tuple:
+def _extract_api_creds(s: requests.Session, html: str, limit: int = 25) -> tuple:
     """从页面引用的 JS 里提取 Bearer 与若干 GraphQL 操作的 queryId"""
     bearer, qids = None, {}
     ops = ("Viewer", "Following", "Followers", "UserTweets", "UserByScreenName")
     js_urls = []
-    for u in re.findall(r'https://abs\.twimg\.com/[^\s"\'<>]+?\.js', html):
+    for u in re.findall(r'https://abs\.twimg\.com/[^\s"\'<>\\]+?\.js(?:\?[^\s"\'<>\\]*)?', html or ""):
         if u not in js_urls:
             js_urls.append(u)
+    # 优先扫描最可能包含 queryId 与 Bearer 的 chunk（main / api / ondemand / bundle）
+    def _rank(u: str) -> int:
+        ul = u.lower()
+        if "/main." in ul:
+            return 0
+        if "api." in ul or "graphql" in ul:
+            return 1
+        if "ondemand." in ul or "bundle." in ul:
+            return 2
+        return 3
+    js_urls.sort(key=_rank)
+    scanned = 0
     for u in js_urls[:limit]:
+        scanned += 1
         try:
-            js = s.get(u, timeout=30).text
+            js = s.get(u, timeout=25).text
         except Exception:
             continue
         if not bearer:
             m = re.search(r'Bearer\s+([A-Za-z0-9%\-_]{80,})', js)
+            if not m:
+                m = re.search(r'(AAAA[A-Za-z0-9%\-_]{80,})', js)
             bearer = m.group(1) if m else None
         for op in ops:
             if op in qids:
                 continue
             for pat in (
-                rf'queryId\s*:\s*"([^"]+)"\s*,\s*operationName\s*:\s*"{op}"',
-                rf'operationName\s*:\s*"{op}"[^{{}}]{{0,200}}?queryId\s*:\s*"([^"]+)"',
-                rf'"queryId"\s*:\s*"([^"]+)"\s*,\s*"operationName"\s*:\s*"{op}"',
+                rf'queryId\s*:\s*["\']([^"\']+)["\']\s*,\s*operationName\s*:\s*["\']{op}["\']',
+                rf'operationName\s*:\s*["\']{op}["\'][^{{}}]{{0,240}}?queryId\s*:\s*["\']([^"\']+)["\']',
+                rf'["\']queryId["\']\s*:\s*["\']([^"\']+)["\']\s*,\s*["\']operationName["\']\s*:\s*["\']{op}["\']',
+                rf'queryId\s*:\s*["\']([^"\']+)["\'][^{{}}]{{0,240}}?operationName\s*:\s*["\']{op}["\']',
             ):
                 m = re.search(pat, js)
                 if m:
@@ -113,12 +129,17 @@ def _extract_api_creds(s: requests.Session, html: str, limit: int = 10) -> tuple
                     break
         if bearer and all(op in qids for op in ops):
             break
+    if not qids.get("UserTweets") or not bearer:
+        logging.warning("X JS 凭据提取不完整: total_js=%d scanned=%d bearer=%s qids=%s",
+                        len(js_urls), scanned, bool(bearer), ",".join(sorted(qids)))
     return bearer, qids
 
 
 _CTX_CACHE = {"key": None, "ts": 0.0, "ctx": None}   # 登录态上下文缓存（避免每轮轮询重复抓页面/JS）
+_CTX_FAIL = {"ts": 0.0, "reason": "", "streak": 0}    # 上下文提取失败记录（防空上下文长缓存与日志刷屏）
 _UID_CACHE = {}                                       # handle -> rest_id
-_CTX_TTL = 900                                        # 15 分钟
+_CTX_TTL = 900                                        # 有效上下文缓存 15 分钟
+_CTX_FAIL_TTL = 60                                    # 失败上下文短缓存 60 秒
 _TWEETS_CACHE = {}                                    # handle -> (ts, tweets)：限流时复用
 _X_LOCK = threading.Lock()
 _X_LAST_REQ = 0.0                                     # 全局最小请求间隔，避免多博主并发把 X 打到 429
@@ -181,13 +202,30 @@ def _authed_context(auth_token: str, force: bool = False) -> tuple:
     """登录态上下文：(session, bearer, ct0, uid, queryIds)，失效抛 RuntimeError（带缓存）"""
     key = auth_token
     now = time.time()
-    if not force and _CTX_CACHE["key"] == key and _CTX_CACHE["ctx"] and now - _CTX_CACHE["ts"] < _CTX_TTL:
-        return _CTX_CACHE["ctx"]
+    if not force:
+        if (_CTX_CACHE["key"] == key and _CTX_CACHE["ctx"]
+                and now - _CTX_CACHE["ts"] < _CTX_TTL
+                and (_CTX_CACHE["ctx"][4] or {}).get("UserTweets")):
+            return _CTX_CACHE["ctx"]
+        # 避免 16 个源在上下文失败后同时重复请求 x.com/home 并刷爆日志
+        if _CTX_FAIL["ts"] and now - _CTX_FAIL["ts"] < _CTX_FAIL_TTL:
+            raise RuntimeError(_CTX_FAIL["reason"] or "X 登录态上下文暂不可用（冷却中）")
+        left = _X_BACKOFF["until"] - now
+        if left > 0 and _CTX_FAIL["streak"] >= 2:
+            raise RuntimeError(f"X 限流/异常退避中（{_X_BACKOFF['reason']}），{int(left)} 秒后自动重试")
     s = _session(auth_token)
     r = s.get("https://x.com/home", timeout=25, allow_redirects=True)
     url = r.url
     if "/i/jf/onboarding" in url or "mode=login" in url or url.rstrip("/").endswith("/login"):
+        _CTX_FAIL.update(ts=now, reason="auth_token 已失效（被踢回登录页）", streak=_CTX_FAIL["streak"] + 1)
         raise RuntimeError("auth_token 已失效（被踢回登录页），请重新登录 x.com 并复制最新值")
+    if r.status_code != 200:
+        reason = f"x.com/home 返回异常 HTTP {r.status_code} (url={url[:80]})"
+        _CTX_FAIL.update(ts=now, reason=reason, streak=_CTX_FAIL["streak"] + 1)
+        if r.status_code in (403, 420, 429) or r.status_code >= 500:
+            _backoff(min(900, 180 * _CTX_FAIL["streak"]), reason)
+        logging.warning("X 上下文获取异常: %s len=%d", reason, len(r.text or ""))
+        raise RuntimeError(reason)
     ct0 = s.cookies.get("ct0") or ""
     bearer, qids = _extract_api_creds(s, r.text)
     uid = ""
@@ -217,8 +255,19 @@ def _authed_context(auth_token: str, force: bool = False) -> tuple:
         # 会把整条登录态主通道废掉、只留下容易被 429 的公开兜底。故降为告警并继续。
         logging.warning("未取到当前账号 user id（GraphQL 时间线不依赖它，继续）")
         uid = ""
-    logging.info("X 登录态上下文: bearer=%s ct0=%s uid=%s qids=%s",
+    logging.info("X 登录态上下文: http=%d url=%s html=%d bearer=%s ct0=%s uid=%s qids=%s",
+                 r.status_code, url[:60], len(r.text or ""),
                  bool(bearer), bool(ct0), bool(uid), ",".join(sorted(qids)))
+    # 绝不把缺少 UserTweets queryId 的空上下文缓存 15 分钟
+    if not qids.get("UserTweets"):
+        _CTX_FAIL["streak"] += 1
+        reason = f"页面 JS 中未找到 UserTweets queryId（http={r.status_code}, bearer={bool(bearer)}, qids={','.join(sorted(qids)) or 'none'}）"
+        _CTX_FAIL.update(ts=now, reason=reason)
+        if _CTX_FAIL["streak"] >= 2:
+            cool = min(900, 300 * (_CTX_FAIL["streak"] - 1))
+            _backoff(cool, "UserTweets queryId 提取连续失败")
+        raise RuntimeError(reason)
+    _CTX_FAIL.update(ts=0.0, reason="", streak=0)
     ctx = (s, bearer, ct0, uid, qids)
     _CTX_CACHE.update(key=key, ts=now, ctx=ctx)
     return ctx
