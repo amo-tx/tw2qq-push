@@ -182,6 +182,26 @@ def _extract_api_creds(s: requests.Session, html: str, limit: int = 25) -> tuple
                         pending.cancel()
                     break
 
+    # 4. 新版 x-web 前端改为 Relay/分包且不再在首页 JS 暴露 GraphQL queryId：
+    #    兜底从自动更新的公开映射表补全缺失的 queryId（不覆盖已从 JS 提取到的值）
+    if not qids.get("UserTweets") or not qids.get("UserByScreenName"):
+        try:
+            r_map = requests.get(
+                "https://raw.githubusercontent.com/fa0311/TwitterInternalAPIDocument/master/docs/json/API.json",
+                timeout=15,
+            )
+            if r_map.status_code == 200:
+                gql_map = (r_map.json() or {}).get("graphql") or {}
+                for op in ops:
+                    if op in qids:
+                        continue
+                    qid = (gql_map.get(op) or {}).get("queryId")
+                    if qid:
+                        qids[op] = qid
+                logging.info("X queryId 兜底映射已加载: %s", ",".join(sorted(qids)))
+        except Exception as e:
+            logging.warning("X queryId 兜底映射加载失败: %s", str(e)[:120])
+
     if not qids.get("UserTweets") or not bearer:
         logging.warning("X JS 凭据提取不完整: total_js=%d extra_chunks=%d scanned=%d bearer=%s qids=%s",
                         len(js_urls), len(extra_chunks), scanned, bool(bearer), ",".join(sorted(qids)))
